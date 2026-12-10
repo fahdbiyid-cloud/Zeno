@@ -5,6 +5,7 @@ import {
   CheckSquare,
   ExternalLink,
   Keyboard,
+  Maximize2,
   MessageSquare,
   Mic,
   MicOff,
@@ -15,6 +16,8 @@ import {
   X,
 } from "lucide-react";
 import { ChatDrawer } from "./components/ChatDrawer";
+import { FullscreenRobotView } from "./components/FullscreenRobotView";
+import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import { RobotFace } from "./components/RobotFace";
 import { WorkspacePanel } from "./components/WorkspacePanel";
 import type {
@@ -111,6 +114,7 @@ export default function App() {
   const [mobileTab, setMobileTab] = useState<"face" | "chat" | "tasks" | "tools">("face");
   const [desktopSideTab, setDesktopSideTab] = useState<"tasks" | "notes" | "tools">("tasks");
   const [showTextComposer, setShowTextComposer] = useState(true);
+  const [isFullscreenFace, setIsFullscreenFace] = useState(false);
 
   // Hardware privileges state
   const [light, setLight] = useState<ZenoLightState>({
@@ -487,6 +491,26 @@ export default function App() {
           }
           break;
 
+        case "set_fullscreen_face":
+          if (action.payload.active) {
+            setIsFullscreenFace(true);
+            try {
+              void document.documentElement.requestFullscreen?.();
+            } catch {
+              // ignore fullscreen API restriction
+            }
+          } else {
+            setIsFullscreenFace(false);
+            try {
+              if (document.fullscreenElement) {
+                void document.exitFullscreen?.();
+              }
+            } catch {
+              // ignore
+            }
+          }
+          break;
+
         case "open_tab":
           if (action.payload.tab === "tasks") {
             setDesktopSideTab("tasks");
@@ -856,8 +880,62 @@ export default function App() {
     }
   };
 
+  const enterFullscreenFace = useCallback(async () => {
+    setIsFullscreenFace(true);
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Fallback to CSS full-viewport overlay if browser blocks native fullscreen
+    }
+  }, []);
+
+  const exitFullscreenFace = useCallback(async () => {
+    setIsFullscreenFace(false);
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement && isFullscreenFace) {
+        // Allow user to stay or exit cleanly when Esc is pressed from native fullscreen
+        setIsFullscreenFace(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+  }, [isFullscreenFace]);
+
   return (
     <div className="min-h-dvh flex flex-col bg-[#090B10] text-[#F4F6FA] relative overflow-x-hidden">
+      {/* Pure Fullscreen Robot Face Mode */}
+      {isFullscreenFace && (
+        <FullscreenRobotView
+          mood={mood}
+          audioLevel={audioLevel}
+          isLiveActive={isLiveActive}
+          isThinking={isThinking}
+          subtitleText={subtitleText}
+          onTapFace={handleTapFace}
+          onToggleLive={() => {
+            if (isLiveActive) {
+              stopLiveSession();
+            } else {
+              void startLiveSession();
+            }
+          }}
+          onExit={() => void exitFullscreenFace()}
+        />
+      )}
+
+      <OfflineIndicator />
       {/* Screen Flashlight / Ambient Lamp Overlay */}
       {light.active && (
         <div
@@ -1036,6 +1114,7 @@ export default function App() {
                 setFacingMode((m) => (m === "user" ? "environment" : "user"))
               }
               onSnapVision={() => void handleSendMessage("صف لي ما تراه الآن وساعدني به.", true)}
+              onEnterFullscreen={() => void enterFullscreenFace()}
               subtitleText={subtitleText}
             />
           </div>
@@ -1115,11 +1194,33 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => void enterFullscreenFace()}
+                aria-label="ملء الشاشة — وجه زينو فقط"
+                title="ملء الشاشة"
+                className="min-h-[52px] min-w-[52px] rounded-2xl bg-[#121724] border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
+              >
+                <Maximize2 className="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowTextComposer((s) => !s)}
                 aria-label="إظهار أو إخفاء لوحة الكتابة"
                 className="min-h-[52px] min-w-[52px] rounded-2xl bg-[#121724] border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0 lg:hidden"
               >
                 <Keyboard className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <PWAInstallButton compact showGuideFallback />
+              <button
+                type="button"
+                onClick={() => void enterFullscreenFace()}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-xs font-medium text-slate-300 inline-flex items-center gap-2 whitespace-nowrap transition-colors"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-sky-400" />
+                <span>وضع الروبوت الكامل (الوجه فقط)</span>
               </button>
             </div>
 

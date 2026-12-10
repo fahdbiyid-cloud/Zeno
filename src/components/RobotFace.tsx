@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Camera, CameraOff, Music, RefreshCw, Sparkles } from "lucide-react";
+import { Camera, CameraOff, Maximize2, Music, RefreshCw, Sparkles } from "lucide-react";
 import type { RobotMood } from "../types/zeno";
 
 interface RobotFaceProps {
@@ -14,6 +14,7 @@ interface RobotFaceProps {
   onToggleCamera: () => void;
   onFlipCamera: () => void;
   onSnapVision: () => void;
+  onEnterFullscreen: () => void;
   subtitleText: string;
 }
 
@@ -63,6 +64,7 @@ export function RobotFace({
   onToggleCamera,
   onFlipCamera,
   onSnapVision,
+  onEnterFullscreen,
   subtitleText,
 }: RobotFaceProps) {
   const [isBlinking, setIsBlinking] = useState(false);
@@ -495,6 +497,20 @@ export function RobotFace({
             <Camera className="w-4 h-4" />
           </button>
         )}
+
+        {/* Fullscreen pure-face mode trigger */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onEnterFullscreen();
+          }}
+          aria-label="ملء الشاشة — عرض وجه زينو فقط"
+          title="ملء الشاشة (وجه الروبوت فقط)"
+          className="absolute bottom-4 right-4 z-20 min-h-[44px] min-w-[44px] rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-300 flex items-center justify-center transition-colors"
+        >
+          <Maximize2 className="w-4 h-4" />
+        </button>
       </div>
 
       {/* Live Spoken / Assistant Subtitle Strip */}

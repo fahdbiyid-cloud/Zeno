@@ -22,6 +22,7 @@ import type {
   ZenoTask,
   ZenoTimer,
 } from "../types/zeno";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface WorkspacePanelProps {
   activeSection: "tasks" | "notes" | "tools";
@@ -573,6 +574,8 @@ export function WorkspacePanel({
             {/* Hardware Privileges */}
             <section className="space-y-2.5">
               <h2 className="text-sm font-semibold text-slate-200">صلاحيات الهاتف والعتاد</h2>
+
+              <PWAInstallButton showGuideFallback />
 
               <button
                 type="button"

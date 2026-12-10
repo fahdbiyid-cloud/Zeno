@@ -85,6 +85,7 @@ export type ZenoClientAction =
   | { type: 'open_app'; payload: AppLaunchLink }
   | { type: 'sing_song'; payload: { title: string; lyrics: string; melodyStyle: 'happy' | 'calm' | 'upbeat' } }
   | { type: 'read_aloud'; payload: { text: string; style?: string } }
+  | { type: 'set_fullscreen_face'; payload: { active: boolean } }
   | { type: 'open_tab'; payload: { tab: 'face' | 'chat' | 'tasks' | 'tools' } };
 
 export interface ZenoContextSnapshot {

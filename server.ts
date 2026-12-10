@@ -286,6 +286,18 @@ const zenoFunctionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "set_fullscreen_face",
+    description:
+      "Enter or exit pure fullscreen robot face mode where only Zeno's face fills the entire phone screen like a real robot.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        active: { type: Type.BOOLEAN, description: "True to enter fullscreen face mode, false to exit." },
+      },
+      required: ["active"],
+    },
+  },
+  {
     name: "get_device_context",
     description:
       "Read the user's current tasks, notes, active timers, time, and location coordinates so Zeno can answer accurately.",
@@ -628,6 +640,14 @@ function executeZenoTool(
       return {
         toolResult: { ok: true, active },
         clientAction: { type: "toggle_camera", payload: { active } },
+      };
+    }
+
+    case "set_fullscreen_face": {
+      const active = Boolean(args.active);
+      return {
+        toolResult: { ok: true, fullscreenFace: active },
+        clientAction: { type: "set_fullscreen_face", payload: { active } },
       };
     }
 
