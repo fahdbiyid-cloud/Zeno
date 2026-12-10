@@ -1,0 +1,6 @@
+{
+  "name": "Zeno AI Assistant",
+  "description": "مساعد روبوتي ذكي يحول هاتفك إلى روبوت تفاعلي بالصوت والرؤية وإنجاز المهام.",
+  "requestFramePermissions": ["microphone", "camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
