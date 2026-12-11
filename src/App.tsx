@@ -66,6 +66,12 @@ const LIGHT_BG: Record<LightColor, string> = {
   red: "#FCA5A5",
 };
 
+let idSequence = 0;
+function nextId(prefix: string): string {
+  idSequence += 1;
+  return `${prefix}-${Date.now()}-${idSequence}`;
+}
+
 function nowTimeLabel(): string {
   return new Date().toLocaleTimeString("ar-EG", {
     hour: "2-digit",
@@ -133,12 +139,16 @@ export default function App() {
   const [isLiveActive, setIsLiveActive] = useState(false);
   const [isLiveConnecting, setIsLiveConnecting] = useState(false);
   const isLiveRef = useRef(false);
+  const isLiveConnectingRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const muteGainRef = useRef<GainNode | null>(null);
   const playerRef = useRef<Pcm24kPlayer | null>(null);
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const liveExpressiveMoodRef = useRef<RobotMood | null>(null);
 
   // Camera refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -241,10 +251,18 @@ export default function App() {
   useEffect(() => {
     if (!isLiveActive) return;
     let rafId = 0;
+    let wasPlaying = false;
     const tick = () => {
-      if (playerRef.current?.isPlaying()) {
+      const playing = Boolean(playerRef.current?.isPlaying());
+      if (playing && playerRef.current) {
+        wasPlaying = true;
         setAudioLevel(playerRef.current.getOutputLevel());
-        setMood("speaking");
+        if (!liveExpressiveMoodRef.current) {
+          setMood("speaking");
+        }
+      } else if (wasPlaying) {
+        wasPlaying = false;
+        setAudioLevel(0);
       }
       rafId = window.requestAnimationFrame(tick);
     };
@@ -463,6 +481,9 @@ export default function App() {
           break;
 
         case "set_robot_mood":
+          if (isLiveRef.current) {
+            liveExpressiveMoodRef.current = action.payload.mood;
+          }
           setMood(action.payload.mood);
           break;
 
@@ -472,11 +493,17 @@ export default function App() {
 
         case "open_app":
           setPendingAppLaunch(action.payload);
+          if (isLiveRef.current) {
+            liveExpressiveMoodRef.current = "excited";
+          }
           setMood("excited");
           playRobotChime("wake");
           break;
 
         case "sing_song":
+          if (isLiveRef.current) {
+            liveExpressiveMoodRef.current = "singing";
+          }
           setMood("singing");
           playRobotMelody(action.payload.melodyStyle);
           if (!isLiveRef.current && action.payload.lyrics) {
@@ -485,6 +512,9 @@ export default function App() {
           break;
 
         case "read_aloud":
+          if (isLiveRef.current) {
+            liveExpressiveMoodRef.current = "reading";
+          }
           setMood("reading");
           if (!isLiveRef.current && action.payload.text) {
             void speakWithTts(action.payload.text, "read");
@@ -539,14 +569,39 @@ export default function App() {
 
   const stopLiveSession = useCallback(() => {
     isLiveRef.current = false;
+    isLiveConnectingRef.current = false;
+    liveExpressiveMoodRef.current = null;
+    liveUserTranscriptRef.current = "";
+    liveAssistantTranscriptRef.current = "";
     setIsLiveActive(false);
     setIsLiveConnecting(false);
     setAudioLevel(0);
     setMood("neutral");
 
     if (processorRef.current) {
-      processorRef.current.disconnect();
+      processorRef.current.onaudioprocess = null;
+      try {
+        processorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
       processorRef.current = null;
+    }
+    if (micSourceRef.current) {
+      try {
+        micSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      micSourceRef.current = null;
+    }
+    if (muteGainRef.current) {
+      try {
+        muteGainRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      muteGainRef.current = null;
     }
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -557,26 +612,47 @@ export default function App() {
       inputAudioCtxRef.current = null;
     }
     if (wsRef.current) {
+      const wsToClose = wsRef.current;
+      wsRef.current = null;
+      wsToClose.onopen = null;
+      wsToClose.onmessage = null;
+      wsToClose.onerror = null;
+      wsToClose.onclose = null;
       try {
-        wsRef.current.close();
+        wsToClose.close();
       } catch {
         // ignore
       }
-      wsRef.current = null;
     }
     playerRef.current?.close();
     playerRef.current = null;
   }, []);
 
   const startLiveSession = useCallback(async () => {
+    if (isLiveRef.current || isLiveConnectingRef.current) return;
+
     setErrorBanner(null);
+    isLiveConnectingRef.current = true;
     setIsLiveConnecting(true);
+
     if (ttsAudioRef.current) {
       ttsAudioRef.current.pause();
       ttsAudioRef.current = null;
     }
 
+    if (!navigator.mediaDevices?.getUserMedia) {
+      isLiveConnectingRef.current = false;
+      setIsLiveConnecting(false);
+      setErrorBanner("المتصفح أو السياق الحالي لا يدعم الوصول إلى الميكروفون للتحدث المباشر.");
+      return;
+    }
+
     try {
+      // Unlock 24kHz playback AudioContext inside user gesture for mobile browsers
+      const player = new Pcm24kPlayer();
+      playerRef.current = player;
+      await player.unlock();
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -584,6 +660,13 @@ export default function App() {
           autoGainControl: true,
         },
       });
+
+      // Abort cleanly if user stopped while permission dialog was open
+      if (!isLiveConnectingRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       micStreamRef.current = stream;
 
       const inputCtx = new AudioContext({ sampleRate: 16000 });
@@ -591,9 +674,6 @@ export default function App() {
         await inputCtx.resume();
       }
       inputAudioCtxRef.current = inputCtx;
-
-      const player = new Pcm24kPlayer();
-      playerRef.current = player;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(
@@ -603,21 +683,35 @@ export default function App() {
 
       const source = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+      const muteGain = inputCtx.createGain();
+      muteGain.gain.value = 0;
+
+      micSourceRef.current = source;
       processorRef.current = processor;
+      muteGainRef.current = muteGain;
 
       source.connect(processor);
-      processor.connect(inputCtx.destination);
+      processor.connect(muteGain);
+      muteGain.connect(inputCtx.destination);
 
-      isLiveRef.current = true;
-      setIsLiveActive(true);
-      setIsLiveConnecting(false);
-      setMood("listening");
-      setSubtitleText("كنسمع ليك دابا... هضر معايا عادي وتقدر تقاطعني فوقتما بغيتي.");
-      playRobotChime("wake");
-      navigator.vibrate?.(18);
+      let wsReadySent = false;
+      const markSessionLive = () => {
+        if (wsReadySent || wsRef.current !== ws) return;
+        wsReadySent = true;
+        isLiveConnectingRef.current = false;
+        isLiveRef.current = true;
+        setIsLiveConnecting(false);
+        setIsLiveActive(true);
+        setMood("listening");
+        setSubtitleText("كنسمع ليك دابا... هضر معايا عادي وتقدر تقاطعني فوقتما بغيتي.");
+        playRobotChime("wake");
+        navigator.vibrate?.(18);
+      };
 
       ws.onopen = () => {
+        if (wsRef.current !== ws) return;
         ws.send(JSON.stringify({ type: "context", state: snapshotRef.current }));
+        markSessionLive();
       };
 
       processor.onaudioprocess = (e) => {
@@ -633,7 +727,7 @@ export default function App() {
           setAudioLevel(Math.min(0.65, avg * 5.5));
         }
 
-        const base64 = float32ToPcm16Base64(channel);
+        const base64 = float32ToPcm16Base64(channel, inputCtx.sampleRate);
         ws.send(JSON.stringify({ type: "audio", data: base64 }));
       };
 
@@ -644,19 +738,26 @@ export default function App() {
             data?: string;
             text?: string;
             message?: string;
+            reason?: string;
             action?: ZenoClientAction;
           };
 
-          if (msg.type === "audio" && msg.data) {
-            setMood("speaking");
+          if (msg.type === "ready") {
+            markSessionLive();
+          } else if (msg.type === "audio" && msg.data) {
+            if (!liveExpressiveMoodRef.current) {
+              setMood("speaking");
+            }
             player.enqueuePcmBase64(msg.data, () => {
               if (isLiveRef.current) {
+                liveExpressiveMoodRef.current = null;
                 setMood("listening");
                 setAudioLevel(0);
               }
             });
           } else if (msg.type === "interrupted") {
             player.stopAll();
+            liveExpressiveMoodRef.current = null;
             setMood("listening");
             setAudioLevel(0);
           } else if (msg.type === "inputTranscript" && msg.text) {
@@ -673,12 +774,12 @@ export default function App() {
               setMessages((prev) => [
                 ...prev,
                 ...(uText
-                  ? [{ id: `u-${Date.now()}`, role: "user" as const, text: uText, timestamp: stamp }]
+                  ? [{ id: nextId("u"), role: "user" as const, text: uText, timestamp: stamp }]
                   : []),
                 ...(aText
                   ? [
                       {
-                        id: `a-${Date.now() + 1}`,
+                        id: nextId("a"),
                         role: "assistant" as const,
                         text: aText,
                         timestamp: stamp,
@@ -689,11 +790,20 @@ export default function App() {
             }
             liveUserTranscriptRef.current = "";
             liveAssistantTranscriptRef.current = "";
+            if ((uText || aText) && !player.isPlaying()) {
+              liveExpressiveMoodRef.current = null;
+            }
           } else if (msg.type === "action" && msg.action) {
             applyClientAction(msg.action);
           } else if (msg.type === "error") {
             setErrorBanner(msg.message || "حدث خطأ في الاتصال الصوتي المباشر.");
             stopLiveSession();
+          } else if (msg.type === "closed") {
+            const wasActive = isLiveRef.current;
+            stopLiveSession();
+            if (wasActive && msg.reason) {
+              setErrorBanner(`انتهت جلسة التحدث المباشر: ${msg.reason}`);
+            }
           }
         } catch {
           // ignore malformed frame
@@ -706,7 +816,7 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (isLiveRef.current) {
+        if (isLiveRef.current || isLiveConnectingRef.current) {
           stopLiveSession();
         }
       };
@@ -733,7 +843,7 @@ export default function App() {
         wsRef.current.send(JSON.stringify({ type: "text", text: prompt }));
         setMessages((prev) => [
           ...prev,
-          { id: `u-${Date.now()}`, role: "user", text: prompt, timestamp: nowTimeLabel() },
+          { id: nextId("u"), role: "user", text: prompt, timestamp: nowTimeLabel() },
         ]);
         if (!customText) setInputText("");
         return;
@@ -744,7 +854,7 @@ export default function App() {
 
       const frameBase64 = includeCameraFrame ? captureCameraBase64() : null;
       const userMsg: ZenoMessage = {
-        id: `u-${Date.now()}`,
+        id: nextId("u"),
         role: "user",
         text: prompt || "ما الذي تراه الآن أمام الكاميرا؟",
         timestamp: nowTimeLabel(),
@@ -776,13 +886,21 @@ export default function App() {
           }),
         });
 
-        const data = (await res.json()) as {
+        const rawBody = await res.text();
+        let data: {
           reply?: string;
           actions?: ZenoClientAction[];
           sources?: Array<{ title: string; uri: string }>;
           mood?: RobotMood;
           error?: string;
-        };
+        } = {};
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          if (!res.ok) {
+            throw new Error("تعذر الاتصال بالخادم حالياً. يرجى المحاولة بعد قليل.");
+          }
+        }
 
         if (!res.ok) {
           throw new Error(data.error || "تعذر الحصول على رد من زينو.");
@@ -810,7 +928,7 @@ export default function App() {
         setMessages((prev) => [
           ...prev,
           {
-            id: `a-${Date.now()}`,
+            id: nextId("a"),
             role: "assistant",
             text: replyText,
             timestamp: nowTimeLabel(),
@@ -921,6 +1039,7 @@ export default function App() {
           mood={mood}
           audioLevel={audioLevel}
           isLiveActive={isLiveActive}
+          isLiveConnecting={isLiveConnecting}
           isThinking={isThinking}
           subtitleText={subtitleText}
           onTapFace={handleTapFace}
@@ -1007,6 +1126,7 @@ export default function App() {
 
         <button
           type="button"
+          disabled={isLiveConnecting}
           onClick={() => {
             if (isLiveActive) {
               stopLiveSession();
@@ -1014,13 +1134,17 @@ export default function App() {
               void startLiveSession();
             }
           }}
-          className={`min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+          className={`min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors disabled:opacity-60 ${
             isLiveActive
               ? "bg-red-500 hover:bg-red-400 text-white"
               : "bg-sky-500 hover:bg-sky-400 text-slate-950"
           }`}
         >
-          {isLiveActive ? "إنهاء التحدث المباشر" : "تحدث مباشر"}
+          {isLiveActive
+            ? "إنهاء التحدث المباشر"
+            : isLiveConnecting
+            ? "جارٍ الاتصال..."
+            : "تحدث مباشر"}
         </button>
       </header>
 

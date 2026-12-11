@@ -6,6 +6,7 @@ interface FullscreenRobotViewProps {
   mood: RobotMood;
   audioLevel: number;
   isLiveActive: boolean;
+  isLiveConnecting?: boolean;
   isThinking: boolean;
   subtitleText: string;
   onTapFace: () => void;
@@ -34,6 +35,7 @@ export function FullscreenRobotView({
   mood,
   audioLevel,
   isLiveActive,
+  isLiveConnecting = false,
   isThinking,
   subtitleText,
   onTapFace,
@@ -409,16 +411,23 @@ export function FullscreenRobotView({
         <div className="flex items-center gap-3">
           <button
             type="button"
+            disabled={isLiveConnecting}
             onClick={onToggleLive}
             aria-label={isLiveActive ? "إيقاف التحدث المباشر" : "تحدث مباشر"}
-            className={`min-h-[48px] px-5 rounded-full font-semibold text-xs sm:text-sm flex items-center gap-2 transition-all ${
+            className={`min-h-[48px] px-5 rounded-full font-semibold text-xs sm:text-sm flex items-center gap-2 transition-all disabled:opacity-60 ${
               isLiveActive
                 ? "bg-red-500/90 text-white shadow-lg shadow-red-500/30"
                 : "bg-white/10 hover:bg-white/20 text-white backdrop-blur-md border border-white/15"
             }`}
           >
             {isLiveActive ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            <span>{isLiveActive ? "إيقاف الصوت" : "تحدث مباشر"}</span>
+            <span>
+              {isLiveActive
+                ? "إيقاف الصوت"
+                : isLiveConnecting
+                ? "جارٍ الاتصال..."
+                : "تحدث مباشر"}
+            </span>
           </button>
 
           <button

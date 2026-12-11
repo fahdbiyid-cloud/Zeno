@@ -3,6 +3,11 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
-registerSW({ immediate: true });
+registerSW({
+  immediate: true,
+  onRegisterError: () => {
+    // Ignore SW registration errors in restricted embedded iframe contexts
+  },
+});
 
 createRoot(document.getElementById('root')!).render(<App />);

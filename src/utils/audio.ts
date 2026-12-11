@@ -1,9 +1,31 @@
 // Audio utilities for Gemini Live 16kHz PCM input, 24kHz PCM output, and UI chimes
 
-export function float32ToPcm16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
+export function downsampleTo16k(float32: Float32Array, inputSampleRate: number): Float32Array {
+  if (!inputSampleRate || inputSampleRate === 16000) {
+    return float32;
+  }
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.max(1, Math.floor(float32.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += float32[j];
+      count++;
+    }
+    result[i] = count > 0 ? sum / count : float32[start] ?? 0;
+  }
+  return result;
+}
+
+export function float32ToPcm16Base64(float32: Float32Array, inputSampleRate = 16000): string {
+  const samples = downsampleTo16k(float32, inputSampleRate);
+  const int16 = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
     int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
   const bytes = new Uint8Array(int16.buffer);
@@ -47,6 +69,13 @@ export class Pcm24kPlayer {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  public async unlock(): Promise<void> {
+    const ctx = this.ensureContext();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
   }
 
   public enqueuePcmBase64(base64: string, onEndAll?: () => void) {
@@ -118,9 +147,26 @@ export class Pcm24kPlayer {
   }
 }
 
+let sharedFxCtx: AudioContext | null = null;
+
+function getSharedFxContext(): AudioContext | null {
+  try {
+    if (!sharedFxCtx || sharedFxCtx.state === "closed") {
+      sharedFxCtx = new AudioContext();
+    }
+    if (sharedFxCtx.state === "suspended") {
+      void sharedFxCtx.resume();
+    }
+    return sharedFxCtx;
+  } catch {
+    return null;
+  }
+}
+
 export function playRobotChime(kind: "wake" | "success" | "timer" | "tap") {
   try {
-    const ctx = new AudioContext();
+    const ctx = getSharedFxContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
 
     const playTone = (freq: number, start: number, duration: number, gainPeak = 0.08) => {
@@ -150,10 +196,6 @@ export function playRobotChime(kind: "wake" | "success" | "timer" | "tap") {
       playTone(880, now + 0.22, 0.16, 0.12);
       playTone(1174.66, now + 0.44, 0.28, 0.12);
     }
-
-    setTimeout(() => {
-      void ctx.close();
-    }, 1200);
   } catch {
     // ignore audio context restrictions
   }
@@ -161,7 +203,8 @@ export function playRobotChime(kind: "wake" | "success" | "timer" | "tap") {
 
 export function playRobotMelody(style: "happy" | "calm" | "upbeat" = "happy") {
   try {
-    const ctx = new AudioContext();
+    const ctx = getSharedFxContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
 
     const scales: Record<"happy" | "calm" | "upbeat", Array<{ f: number; d: number }>> = {
@@ -212,10 +255,6 @@ export function playRobotMelody(style: "happy" | "calm" | "upbeat" = "happy") {
       osc.stop(cursor + note.d + 0.02);
       cursor += note.d * 0.92;
     }
-
-    setTimeout(() => {
-      void ctx.close();
-    }, Math.ceil((cursor - now + 0.5) * 1000));
   } catch {
     // ignore audio context restrictions
   }

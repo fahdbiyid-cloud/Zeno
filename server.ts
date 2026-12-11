@@ -685,21 +685,29 @@ async function createApp() {
 
   app.post("/api/chat", async (req, res) => {
     try {
-      const {
-        message,
-        history = [],
-        imageBase64,
-        imageMimeType,
-        contextState,
-        language = "darija",
-      } = req.body as {
-        message: string;
-        history?: Array<{ role: "user" | "assistant"; text: string }>;
-        imageBase64?: string;
-        imageMimeType?: string;
+      const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+        message?: unknown;
+        history?: unknown;
+        imageBase64?: unknown;
+        imageMimeType?: unknown;
         contextState?: ZenoContextSnapshot;
-        language?: string;
+        language?: unknown;
       };
+      const message = typeof body.message === "string" ? body.message : "";
+      const rawHistory = Array.isArray(body.history) ? body.history : [];
+      const history = rawHistory.filter(
+        (item): item is { role: "user" | "assistant"; text: string } =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              "text" in item &&
+              typeof (item as { text?: unknown }).text === "string"
+          )
+      );
+      const imageBase64 = typeof body.imageBase64 === "string" ? body.imageBase64 : undefined;
+      const imageMimeType = typeof body.imageMimeType === "string" ? body.imageMimeType : undefined;
+      const contextState = body.contextState;
+      const language = typeof body.language === "string" ? body.language : "darija";
 
       if (!process.env.GEMINI_API_KEY) {
         res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
@@ -977,37 +985,54 @@ async function createApp() {
     }
   });
 
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, "dist");
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
-      app.get("*", (_req, res) => {
+      app.get("*", (req, res) => {
+        if (req.path.startsWith("/api/")) {
+          res.status(404).json({ error: "API route not found" });
+          return;
+        }
         res.sendFile(path.join(distPath, "index.html"));
       });
     }
   } else {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: false,
+        ws: {
+          server,
+          path: "/__vite_ws",
+        },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
   }
 
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
-
   server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url || "/", `http://${request.headers.host}`);
+    const url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
     if (url.pathname === "/api/live-ws") {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
+    } else if (url.pathname === "/__vite_ws") {
+      // Handled by Vite's attached WebSocket server on the shared HTTP server
+      return;
+    } else {
+      socket.destroy();
     }
   });
 
   wss.on("connection", async (clientWs: WebSocket, req) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host}`);
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const voiceName = url.searchParams.get("voice") || "Zephyr";
     const lang = url.searchParams.get("lang") || "darija";
 
@@ -1020,11 +1045,73 @@ async function createApp() {
       location: null,
     };
 
+    type ClientWsMessage = {
+      type: "audio" | "video" | "text" | "context";
+      data?: string;
+      text?: string;
+      state?: ZenoContextSnapshot;
+    };
+
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let closed = false;
+    let pendingContext: ZenoContextSnapshot | null = null;
+    const pendingQueue: ClientWsMessage[] = [];
+
+    const forwardToGemini = (msg: ClientWsMessage) => {
+      if (!liveSession || closed) return;
+      if (msg.type === "audio" && msg.data) {
+        liveSession.sendRealtimeInput({
+          audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
+        });
+      } else if (msg.type === "video" && msg.data) {
+        liveSession.sendRealtimeInput({
+          video: { data: msg.data, mimeType: "image/jpeg" },
+        });
+      } else if (msg.type === "text" && msg.text) {
+        liveSession.sendRealtimeInput({ text: msg.text });
+      } else if (msg.type === "context" && msg.state) {
+        snapshot = msg.state;
+        liveSession.sendContextUpdate({
+          systemInstruction: buildSystemInstruction(snapshot, lang),
+        });
+      }
+    };
+
+    // Attach listeners immediately so early messages sent while live.connect() is resolving are never lost
+    clientWs.on("message", (raw) => {
+      if (closed) return;
+      try {
+        const msg = JSON.parse(raw.toString()) as ClientWsMessage;
+        if (!liveSession) {
+          if (msg.type === "context" && msg.state) {
+            snapshot = msg.state;
+            pendingContext = msg.state;
+          } else {
+            if (pendingQueue.length >= 40) {
+              pendingQueue.shift();
+            }
+            pendingQueue.push(msg);
+          }
+          return;
+        }
+        forwardToGemini(msg);
+      } catch (err) {
+        console.error("Invalid client WS message:", err);
+      }
+    });
+
+    clientWs.on("close", () => {
+      closed = true;
+      pendingQueue.length = 0;
+      try {
+        liveSession?.close();
+      } catch {
+        // ignore close errors
+      }
+    });
 
     try {
-      liveSession = await liveAi.live.connect({
+      const connectedSession = await liveAi.live.connect({
         model: "gemini-4-live",
         config: {
           responseModalities: [Modality.AUDIO],
@@ -1040,12 +1127,12 @@ async function createApp() {
         },
         callbacks: {
           onopen: () => {
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (!closed && clientWs.readyState === WebSocket.OPEN) {
               clientWs.send(JSON.stringify({ type: "ready" }));
             }
           },
           onmessage: (message: LiveServerMessage) => {
-            if (clientWs.readyState !== WebSocket.OPEN) return;
+            if (closed || clientWs.readyState !== WebSocket.OPEN) return;
 
             const content = message.serverContent;
             if (content?.inputTranscription?.text) {
@@ -1094,7 +1181,7 @@ async function createApp() {
           onerror: (err) => {
             const formatted = formatGeminiApiError(err);
             console.error("Gemini Live error:", formatted.status, formatted.message);
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (!closed && clientWs.readyState === WebSocket.OPEN) {
               clientWs.send(
                 JSON.stringify({
                   type: "error",
@@ -1103,17 +1190,46 @@ async function createApp() {
               );
             }
           },
-          onclose: () => {
+          onclose: (event) => {
+            if (event && event.code && event.code !== 1000 && event.code !== 1005) {
+              console.warn("Gemini Live closed:", event.code, event.reason);
+            }
             if (!closed && clientWs.readyState === WebSocket.OPEN) {
-              clientWs.send(JSON.stringify({ type: "closed" }));
+              clientWs.send(
+                JSON.stringify({
+                  type: "closed",
+                  code: event?.code,
+                  reason: event?.reason,
+                })
+              );
             }
           },
         },
       });
+
+      if (closed) {
+        try {
+          connectedSession.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      liveSession = connectedSession;
+
+      if (pendingContext) {
+        forwardToGemini({ type: "context", state: pendingContext });
+        pendingContext = null;
+      }
+      while (pendingQueue.length > 0 && !closed) {
+        const queued = pendingQueue.shift();
+        if (queued) forwardToGemini(queued);
+      }
     } catch (err) {
       const formatted = formatGeminiApiError(err);
       console.error("Failed to connect Gemini Live:", formatted.status, formatted.message);
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (!closed && clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(
           JSON.stringify({
             type: "error",
@@ -1124,46 +1240,6 @@ async function createApp() {
       }
       return;
     }
-
-    clientWs.on("message", (raw) => {
-      if (!liveSession || closed) return;
-      try {
-        const msg = JSON.parse(raw.toString()) as {
-          type: "audio" | "video" | "text" | "context";
-          data?: string;
-          text?: string;
-          state?: ZenoContextSnapshot;
-        };
-
-        if (msg.type === "audio" && msg.data) {
-          liveSession.sendRealtimeInput({
-            audio: { data: msg.data, mimeType: "audio/pcm;rate=16000" },
-          });
-        } else if (msg.type === "video" && msg.data) {
-          liveSession.sendRealtimeInput({
-            video: { data: msg.data, mimeType: "image/jpeg" },
-          });
-        } else if (msg.type === "text" && msg.text) {
-          liveSession.sendRealtimeInput({ text: msg.text });
-        } else if (msg.type === "context" && msg.state) {
-          snapshot = msg.state;
-          liveSession.sendContextUpdate({
-            systemInstruction: buildSystemInstruction(snapshot, lang),
-          });
-        }
-      } catch (err) {
-        console.error("Invalid client WS message:", err);
-      }
-    });
-
-    clientWs.on("close", () => {
-      closed = true;
-      try {
-        liveSession?.close();
-      } catch {
-        // ignore close errors
-      }
-    });
   });
 
   server.listen(PORT, "0.0.0.0", () => {
